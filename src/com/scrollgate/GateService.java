@@ -89,6 +89,8 @@ public class GateService extends AccessibilityService {
         boolean clips;           // full-screen reels viewer
         Rect trayRect;           // stories tray on Home
         Rect searchRect;         // search bar on the Search tab
+        Rect exploreBarRect;     // the whole strip holding the search bar
+        Rect topBarRect;         // Home's or Explore's top bar, whichever is on screen
         boolean searchActive;    // search bar focused or has text
         boolean homeMarker;      // Home feed's own top bar or stories tray is on screen
         int nodes;
@@ -128,8 +130,17 @@ public class GateService extends AccessibilityService {
     private boolean analyzeDirty;   // something changed while it was running
 
     // Positions remembered from earlier reads, so a tab tap can be handled without a read.
+    // Saved in the Store, so even the first tap after a restart lands in the right place.
     private int lastTrayBottom = -1;
     private int lastSearchBottom = -1;
+    private int lastTopBarBottom = -1;
+
+    /** Where the Explore block starts: right under the strip holding the search bar. */
+    private int exploreTop(Snap s) {
+        if (s.exploreBarRect != null) return s.exploreBarRect.bottom;
+        if (s.searchRect != null) return s.searchRect.bottom + dp(7);
+        return lastSearchBottom > 0 ? lastSearchBottom : s.root.top + dp(96);
+    }
 
     private final Runnable analyzeRunnable = this::startAnalyze;
 
@@ -163,6 +174,9 @@ public class GateService extends AccessibilityService {
         worker = new HandlerThread("scrollgate-read");
         worker.start();
         workerHandler = new Handler(worker.getLooper());
+        lastTrayBottom = store.position("trayBottom");
+        lastSearchBottom = store.position("searchBottom");
+        lastTopBarBottom = store.position("topBarBottom");
         // If we were killed while the sound was muted, give the volume back.
         int saved = store.savedVolume();
         if (saved > 0 && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
@@ -375,7 +389,10 @@ public class GateService extends AccessibilityService {
             } else if (next == Screen.HOME_FEED) {
                 showBlock(s, lastTrayBottom > 0 ? lastTrayBottom : s.root.top, HOME_MSG);
             } else {
-                showBlock(s, lastSearchBottom > 0 ? lastSearchBottom : s.root.top + dp(120), EXPLORE_MSG);
+                int top = lastSearchBottom > 0 ? lastSearchBottom
+                        : lastTopBarBottom > 0 ? lastTopBarBottom
+                        : s.root.top + dp(96);
+                showBlock(s, top, EXPLORE_MSG);
             }
             updateIndicators();
             Log.d(TAG, "tab tap " + tab + " handled " + (SystemClock.uptimeMillis() - e.getEventTime()) + "ms after tap");
@@ -421,8 +438,18 @@ public class GateService extends AccessibilityService {
 
         Snap s = r.snap;
         lastSnap = s;
-        if (s.trayRect != null) lastTrayBottom = s.trayRect.bottom;
-        if (s.searchRect != null) lastSearchBottom = s.searchRect.bottom + dp(12);
+        if (s.trayRect != null && s.trayRect.bottom != lastTrayBottom) {
+            lastTrayBottom = s.trayRect.bottom;
+            store.setPosition("trayBottom", lastTrayBottom);
+        }
+        if ((s.exploreBarRect != null || s.searchRect != null) && exploreTop(s) != lastSearchBottom) {
+            lastSearchBottom = exploreTop(s);
+            store.setPosition("searchBottom", lastSearchBottom);
+        }
+        if (s.topBarRect != null && s.topBarRect.bottom != lastTopBarBottom) {
+            lastTopBarBottom = s.topBarRect.bottom;
+            store.setPosition("topBarBottom", lastTopBarBottom);
+        }
         long now = SystemClock.elapsedRealtime();
         if (s.clips && !inClipsViewer) {
             inClipsViewer = true;
@@ -482,6 +509,11 @@ public class GateService extends AccessibilityService {
                     s.homeMarker = true;
                 }
                 if (id.equals("main_feed_action_bar") || id.equals("title_logo")) s.homeMarker = true;
+                if (id.equals("main_feed_action_bar")) s.topBarRect = b;
+                if (id.equals("explore_action_bar")) {
+                    s.exploreBarRect = b;
+                    s.topBarRect = b;
+                }
                 if (id.equals("action_bar_search_edit_text")) {
                     s.searchRect = b;
                     CharSequence t = n.getText();
@@ -550,7 +582,7 @@ public class GateService extends AccessibilityService {
                 break;
             }
             case EXPLORE_GRID: {
-                int top = s.searchRect != null ? s.searchRect.bottom + dp(12) : s.root.top + dp(120);
+                int top = exploreTop(s);
                 showBlock(s, top, EXPLORE_MSG);
                 break;
             }

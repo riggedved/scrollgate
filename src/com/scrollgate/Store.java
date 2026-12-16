@@ -82,6 +82,15 @@ final class Store {
         p.edit().putString("lastDump", s).apply();
     }
 
+    /** A remembered on-screen position (pixels), or -1 if not known yet. */
+    int position(String key) {
+        return p.getInt("pos_" + key, -1);
+    }
+
+    void setPosition(String key, int px) {
+        p.edit().putInt("pos_" + key, px).apply();
+    }
+
     int savedVolume() {
         return p.getInt("savedVolume", -1);
     }
