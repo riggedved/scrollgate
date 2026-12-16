@@ -13,9 +13,11 @@ import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -87,6 +89,7 @@ public class GateService extends AccessibilityService {
         Rect trayRect;           // stories tray on Home
         Rect searchRect;         // search bar on the Search tab
         boolean searchActive;    // search bar focused or has text
+        boolean homeMarker;      // Home feed's own top bar or stories tray is on screen
         int nodes;
     }
 
@@ -115,10 +118,18 @@ public class GateService extends AccessibilityService {
     private boolean chipShown, debugShown, muted;
     private boolean scrolledToTopThisVisit;
 
-    private final Runnable analyzeRunnable = () -> {
-        analyzePending = false;
-        analyzeNow();
-    };
+    // Reading Instagram's screen can take hundreds of ms while Instagram is busy, so it runs
+    // on this worker thread. The main thread stays free for events and overlays.
+    private HandlerThread worker;
+    private Handler workerHandler;
+    private boolean analyzeRunning; // a read is in flight on the worker
+    private boolean analyzeDirty;   // something changed while it was running
+
+    // Positions remembered from earlier reads, so a tab tap can be handled without a read.
+    private int lastTrayBottom = -1;
+    private int lastSearchBottom = -1;
+
+    private final Runnable analyzeRunnable = this::startAnalyze;
 
     private final Runnable tickRunnable = new Runnable() {
         @Override
@@ -133,7 +144,7 @@ public class GateService extends AccessibilityService {
             if (power.isInteractive() && isScrollZone(screen) && store.remainingMs() > 0) {
                 store.addUsed(dt);
             }
-            analyzeNow();
+            requestAnalyze();
             handler.postDelayed(this, 1000);
         }
     };
@@ -147,6 +158,9 @@ public class GateService extends AccessibilityService {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         audio = (AudioManager) getSystemService(AUDIO_SERVICE);
         power = (PowerManager) getSystemService(POWER_SERVICE);
+        worker = new HandlerThread("scrollgate-read");
+        worker.start();
+        workerHandler = new Handler(worker.getLooper());
         // If we were killed while the sound was muted, give the volume back.
         int saved = store.savedVolume();
         if (saved > 0 && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
@@ -162,6 +176,7 @@ public class GateService extends AccessibilityService {
     @Override
     public void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        if (worker != null) worker.quitSafely();
         leaveInstagram();
         super.onDestroy();
     }
@@ -175,6 +190,7 @@ public class GateService extends AccessibilityService {
         if (pkg.equals(getPackageName())) return;
         int type = e.getEventType();
         if (IG.equals(pkg)) {
+            lastEventTime = e.getEventTime();
             if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) onScroll(e);
             if (type == AccessibilityEvent.TYPE_VIEW_CLICKED && onTabClicked(e)) return;
             requestAnalyze();
@@ -183,34 +199,121 @@ public class GateService extends AccessibilityService {
         }
     }
 
-    private static final long MIN_GAP_MS = 80;
+    private static final long MIN_GAP_MS = 100;
     private long lastAnalyzeAt;
 
     /**
-     * Leading + trailing throttle: the first event is handled at once (no lag), and a playing
-     * video's nonstop content changes still get looked at only every MIN_GAP_MS.
+     * Single flight: at most one read runs at a time, and changes that arrive meanwhile are
+     * folded into one more read afterwards. Nothing can pile up, however busy Instagram is.
      */
     private void requestAnalyze() {
+        if (analyzeRunning) {
+            analyzeDirty = true;
+            return;
+        }
         if (analyzePending) return;
         long wait = lastAnalyzeAt + MIN_GAP_MS - SystemClock.elapsedRealtime();
         if (wait <= 0) {
-            analyzeNow();
+            startAnalyze();
         } else {
             analyzePending = true;
             handler.postDelayed(analyzeRunnable, wait);
         }
     }
 
-    /** Act on a tab tap right away, before Instagram even draws the new screen. */
+    /** What one read of Instagram's screen found. Made on the worker, used on the main thread. */
+    private static final class Read {
+        String pkg; // package of the active window, null if unknown
+        Snap snap;  // only when pkg is Instagram
+    }
+
+    private void startAnalyze() {
+        handler.removeCallbacks(analyzeRunnable);
+        analyzePending = false;
+        analyzeRunning = true;
+        analyzeDirty = false;
+        final long eventTime = lastEventTime;
+        final int gen = tapGeneration;
+        workerHandler.post(() -> {
+            long t0 = SystemClock.elapsedRealtime();
+            Read r = readScreen();
+            long cost = SystemClock.elapsedRealtime() - t0;
+            handler.post(() -> onRead(r, cost, eventTime, gen));
+        });
+    }
+
+    /** Bumped on every tab tap: a read that started before the tap shows the old screen. */
+    private int tapGeneration;
+
+    /** Runs on the worker thread. */
+    private Read readScreen() {
+        Read r = new Read();
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null || root.getPackageName() == null) return r;
+            r.pkg = root.getPackageName().toString();
+            if (IG.equals(r.pkg)) r.snap = snapshot(root);
+        } catch (RuntimeException ex) {
+            Log.w(TAG, "read failed: " + ex);
+            r.pkg = null;
+        }
+        return r;
+    }
+
+    /** Runs on the main thread. */
+    private void onRead(Read r, long cost, long eventTime, int gen) {
+        analyzeRunning = false;
+        lastAnalyzeAt = SystemClock.elapsedRealtime();
+        lastAnalyzeCost = cost;
+        if (gen != tapGeneration) {
+            // Stale: read before a tab tap. Don't undo the tap's instant result; read again.
+            startAnalyze();
+            return;
+        }
+        apply(r);
+        if (igForeground) {
+            Snap s = r.snap;
+            Log.d(TAG, "read " + cost + "ms screen=" + screen
+                    + (s != null ? " tab=" + s.tab + " tabBar=" + s.tabBar + " back=" + s.back
+                    + " home=" + s.homeMarker + " clips=" + s.clips + " nodes=" + s.nodes : "")
+                    + " total=" + (SystemClock.uptimeMillis() - eventTime) + "ms");
+        }
+        if (analyzeDirty) {
+            analyzeDirty = false;
+            requestAnalyze();
+        }
+    }
+
+    /**
+     * A tab tap tells us where the user is going before Instagram draws anything, so the
+     * block goes up (or comes down) right away. A read afterwards confirms it.
+     */
     private boolean onTabClicked(AccessibilityEvent e) {
         AccessibilityNodeInfo src = e.getSource();
         String tab = src == null ? null : TAB_IDS.get(shortId(src.getViewIdResourceName()));
         if (tab == null) return false;
-        if ("reels".equals(tab) && store.remainingMs() <= 0 && lastSnap != null) {
-            // Black out at the tap itself, before the first reel can show or play.
-            showBlock(lastSnap, lastSnap.root.top, REELS_MSG);
+        tapGeneration++;
+        Snap s = lastSnap;
+        if (s != null) {
+            Screen next = "home".equals(tab) ? Screen.HOME_FEED
+                    : "search".equals(tab) ? Screen.EXPLORE_GRID
+                    : "reels".equals(tab) ? Screen.REELS_TAB
+                    : Screen.OTHER;
+            screen = next;
+            boolean out = store.remainingMs() <= 0;
+            if (!out || next == Screen.OTHER) {
+                hideBlock();
+            } else if (next == Screen.REELS_TAB) {
+                showBlock(s, s.root.top, REELS_MSG);
+            } else if (next == Screen.HOME_FEED) {
+                showBlock(s, lastTrayBottom > 0 ? lastTrayBottom : s.root.top, HOME_MSG);
+            } else {
+                showBlock(s, lastSearchBottom > 0 ? lastSearchBottom : s.root.top + dp(120), EXPLORE_MSG);
+            }
+            updateIndicators();
+            Log.d(TAG, "tab tap " + tab + " handled " + (SystemClock.uptimeMillis() - e.getEventTime()) + "ms after tap");
         }
-        analyzeNow();
+        requestAnalyze();
         return true;
     }
 
@@ -235,31 +338,23 @@ public class GateService extends AccessibilityService {
 
     // ---------------------------------------------------------------- analysis
 
+    static final String TAG = "ScrollGate";
     private long lastAnalyzeCost;
+    private volatile long lastEventTime; // uptimeMillis of the latest Instagram event
 
-    private void analyzeNow() {
-        long t0 = SystemClock.elapsedRealtime();
-        lastAnalyzeAt = t0;
-        handler.removeCallbacks(analyzeRunnable);
-        analyzePending = false;
-        analyzeInner();
-        lastAnalyzeCost = SystemClock.elapsedRealtime() - t0;
-    }
-
-    private void analyzeInner() {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null || root.getPackageName() == null) return;
-        String pkg = root.getPackageName().toString();
-        if (pkg.equals(getPackageName())) return;
-        if (!IG.equals(pkg)) {
+    private void apply(Read r) {
+        if (r.pkg == null || r.pkg.equals(getPackageName())) return;
+        if (!IG.equals(r.pkg)) {
             leaveInstagram();
             return;
         }
         igForeground = true;
         startTicking();
 
-        Snap s = snapshot(root);
+        Snap s = r.snap;
         lastSnap = s;
+        if (s.trayRect != null) lastTrayBottom = s.trayRect.bottom;
+        if (s.searchRect != null) lastSearchBottom = s.searchRect.bottom + dp(12);
         long now = SystemClock.elapsedRealtime();
         if (s.clips && !inClipsViewer) {
             inClipsViewer = true;
@@ -313,7 +408,11 @@ public class GateService extends AccessibilityService {
                     if ("home".equals(tab)) s.homeTab = n;
                 }
                 if (id.equals("action_bar_button_back")) s.back = true;
-                if (id.equals("reels_tray_container")) s.trayRect = b;
+                if (id.equals("reels_tray_container")) {
+                    s.trayRect = b;
+                    s.homeMarker = true;
+                }
+                if (id.equals("main_feed_action_bar") || id.equals("title_logo")) s.homeMarker = true;
                 if (id.equals("action_bar_search_edit_text")) {
                     s.searchRect = b;
                     CharSequence t = n.getText();
@@ -346,7 +445,9 @@ public class GateService extends AccessibilityService {
             return swipedInViewer ? Screen.REEL_SWIPED : Screen.SINGLE_REEL;
         }
         if (s.tabBar && !s.back) {
-            if ("home".equals(s.tab)) return Screen.HOME_FEED;
+            // Right after launch Instagram may not mark any tab as selected yet, so the
+            // Home feed's own top bar / stories tray count too.
+            if ("home".equals(s.tab) || (s.tab == null && s.homeMarker)) return Screen.HOME_FEED;
             if ("search".equals(s.tab) && !s.searchActive) return Screen.EXPLORE_GRID;
         }
         return Screen.OTHER;
@@ -373,13 +474,12 @@ public class GateService extends AccessibilityService {
                     s.homeTab.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                 }
                 int top = s.trayRect != null ? s.trayRect.bottom : s.root.top;
-                showBlock(s, top, "Home feed is closed for today.\n\n"
-                        + "Stories, DMs, profiles and search still work.");
+                showBlock(s, top, HOME_MSG);
                 break;
             }
             case EXPLORE_GRID: {
                 int top = s.searchRect != null ? s.searchRect.bottom + dp(12) : s.root.top + dp(120);
-                showBlock(s, top, "Explore is closed for today.\n\nTap the search bar to find someone.");
+                showBlock(s, top, EXPLORE_MSG);
                 break;
             }
             case REELS_TAB:
@@ -400,6 +500,10 @@ public class GateService extends AccessibilityService {
 
     private static final String REELS_MSG = "Reels are closed for today.\n\n"
             + "Reels sent to you in DMs still play.";
+    private static final String HOME_MSG = "Home feed is closed for today.\n\n"
+            + "Stories, DMs, profiles and search still work.";
+    private static final String EXPLORE_MSG = "Explore is closed for today.\n\n"
+            + "Tap the search bar to find someone.";
 
     private void leaveInstagram() {
         igForeground = false;
@@ -430,6 +534,7 @@ public class GateService extends AccessibilityService {
         if (Build.VERSION.SDK_INT >= 28) {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         }
+        lp.windowAnimations = 0; // appear and disappear instantly, no fade
         return lp;
     }
 
@@ -550,7 +655,11 @@ public class GateService extends AccessibilityService {
             return;
         }
         blockText.setText(msg);
+        boolean wasHidden = mainWin.rect == null;
         mainWin.show(new Rect(0, top, w, mainBottom));
+        if (wasHidden) {
+            Log.d(TAG, "block shown " + (SystemClock.uptimeMillis() - lastEventTime) + "ms after event");
+        }
         if (pill != null) {
             Rect frame = new Rect(0, pill.top, w, bottom);
             Rect hole = new Rect(pill);
