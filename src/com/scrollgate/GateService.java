@@ -1,0 +1,759 @@
+package com.scrollgate;
+
+import android.accessibilityservice.AccessibilityService;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Watches Instagram and limits the endless-scroll parts of it.
+ *
+ * Block list (everything else is allowed: DMs, Instants, stories, profiles, search, posting):
+ *   HOME_FEED     Home tab, top level
+ *   EXPLORE_GRID  Search tab, top level, search bar not in use
+ *   REELS_TAB     Reels tab
+ *   REEL_SWIPED   a reel opened from somewhere else (a DM, a profile) after you swipe to the next one
+ *
+ * Time on those screens comes out of a daily budget. When it runs out, Home and Explore
+ * get covered below the stories / search bar, the Reels tab jumps to your DMs, and
+ * swiping past a sent reel goes back.
+ */
+public class GateService extends AccessibilityService {
+    static final String IG = "com.instagram.android";
+
+    enum Screen { NOT_INSTAGRAM, OTHER, HOME_FEED, EXPLORE_GRID, REELS_TAB, SINGLE_REEL, REEL_SWIPED }
+
+    // Bottom tab bar view IDs, and content descriptions as a fallback.
+    private static final Map<String, String> TAB_IDS = new HashMap<>();
+    private static final Map<String, String> TAB_DESCS = new HashMap<>();
+
+    static {
+        TAB_IDS.put("feed_tab", "home");
+        TAB_IDS.put("search_tab", "search");
+        TAB_IDS.put("clips_tab", "reels");
+        TAB_IDS.put("profile_tab", "profile");
+        TAB_IDS.put("direct_tab", "dms");
+        TAB_IDS.put("creation_tab", "create");
+        TAB_DESCS.put("Home", "home");
+        TAB_DESCS.put("Search and explore", "search");
+        TAB_DESCS.put("Search", "search");
+        TAB_DESCS.put("Explore", "search");
+        TAB_DESCS.put("Reels", "reels");
+        TAB_DESCS.put("Profile", "profile");
+        TAB_DESCS.put("Messages", "dms");
+    }
+
+    /** What one look at Instagram's screen found. */
+    private static final class Snap {
+        Rect root = new Rect();
+        final Map<String, Rect> ids = new LinkedHashMap<>();
+        final List<String> selected = new ArrayList<>();
+        String tab;              // selected bottom tab: home, search, reels, ...
+        boolean tabBar;          // bottom tab bar is on screen
+        boolean tabBarFromId;
+        Rect tabBarRect;
+        Rect pillRect;           // union of the bottom tab buttons
+        AccessibilityNodeInfo homeTab;
+        boolean back;            // a back button at the top: we're inside a pushed screen
+        boolean clips;           // full-screen reels viewer
+        Rect trayRect;           // stories tray on Home
+        Rect searchRect;         // search bar on the Search tab
+        boolean searchActive;    // search bar focused or has text
+        int nodes;
+    }
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private Store store;
+    private WindowManager wm;
+    private AudioManager audio;
+    private PowerManager power;
+
+    private Screen screen = Screen.NOT_INSTAGRAM;
+    private Snap lastSnap;
+    private boolean igForeground;
+    private boolean ticking;
+    private long lastTickAt;
+    private boolean analyzePending;
+
+    private boolean inClipsViewer;
+    private long clipsEnteredAt;
+    private boolean swipedInViewer;
+
+    private long lastActionAt;
+    private long lastDumpAt;
+    private String lastScrollInfo = "-";
+
+    private TextView chipView, debugView;
+    private boolean chipShown, debugShown, muted;
+    private boolean scrolledToTopThisVisit;
+
+    private final Runnable analyzeRunnable = () -> {
+        analyzePending = false;
+        analyzeNow();
+    };
+
+    private final Runnable tickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!igForeground) {
+                ticking = false;
+                return;
+            }
+            long now = SystemClock.elapsedRealtime();
+            long dt = Math.min(now - lastTickAt, 2500);
+            lastTickAt = now;
+            if (power.isInteractive() && isScrollZone(screen) && store.remainingMs() > 0) {
+                store.addUsed(dt);
+            }
+            analyzeNow();
+            handler.postDelayed(this, 1000);
+        }
+    };
+
+    // ---------------------------------------------------------------- lifecycle
+
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        store = new Store(this);
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+        power = (PowerManager) getSystemService(POWER_SERVICE);
+        // If we were killed while the sound was muted, give the volume back.
+        int saved = store.savedVolume();
+        if (saved > 0 && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0);
+        }
+        store.setSavedVolume(-1);
+    }
+
+    @Override
+    public void onInterrupt() {
+    }
+
+    @Override
+    public void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
+        leaveInstagram();
+        super.onDestroy();
+    }
+
+    // ---------------------------------------------------------------- events
+
+    @Override
+    public void onAccessibilityEvent(AccessibilityEvent e) {
+        if (e == null || store == null) return;
+        String pkg = e.getPackageName() == null ? "" : e.getPackageName().toString();
+        if (pkg.equals(getPackageName())) return;
+        int type = e.getEventType();
+        if (IG.equals(pkg)) {
+            if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) onScroll(e);
+            if (type == AccessibilityEvent.TYPE_VIEW_CLICKED && onTabClicked(e)) return;
+            requestAnalyze();
+        } else if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && igForeground) {
+            requestAnalyze(); // maybe we left Instagram
+        }
+    }
+
+    private static final long MIN_GAP_MS = 80;
+    private long lastAnalyzeAt;
+
+    /**
+     * Leading + trailing throttle: the first event is handled at once (no lag), and a playing
+     * video's nonstop content changes still get looked at only every MIN_GAP_MS.
+     */
+    private void requestAnalyze() {
+        if (analyzePending) return;
+        long wait = lastAnalyzeAt + MIN_GAP_MS - SystemClock.elapsedRealtime();
+        if (wait <= 0) {
+            analyzeNow();
+        } else {
+            analyzePending = true;
+            handler.postDelayed(analyzeRunnable, wait);
+        }
+    }
+
+    /** Act on a tab tap right away, before Instagram even draws the new screen. */
+    private boolean onTabClicked(AccessibilityEvent e) {
+        AccessibilityNodeInfo src = e.getSource();
+        String tab = src == null ? null : TAB_IDS.get(shortId(src.getViewIdResourceName()));
+        if (tab == null) return false;
+        if ("reels".equals(tab) && store.remainingMs() <= 0) {
+            long now = SystemClock.elapsedRealtime();
+            lastActionAt = now;
+            Toast.makeText(this, "Reels time is over for today", Toast.LENGTH_SHORT).show();
+            openDmInbox();
+            return true;
+        }
+        analyzeNow();
+        return true;
+    }
+
+    /** A vertical swipe in the full-screen reels viewer means "next reel". */
+    private void onScroll(AccessibilityEvent e) {
+        if (!inClipsViewer) return;
+        AccessibilityNodeInfo src = e.getSource();
+        Rect b = new Rect();
+        String id = null;
+        if (src != null) {
+            src.getBoundsInScreen(b);
+            id = src.getViewIdResourceName();
+        }
+        int screenH = lastSnap != null ? lastSnap.root.height() : getResources().getDisplayMetrics().heightPixels;
+        boolean big = b.height() > screenH * 0.6f || (id != null && id.contains("clips_viewer"));
+        boolean horizontal = Build.VERSION.SDK_INT >= 28 && e.getScrollDeltaX() > 0 && e.getScrollDeltaY() == 0;
+        boolean afterGrace = SystemClock.elapsedRealtime() - clipsEnteredAt > 900;
+        lastScrollInfo = "id=" + shortId(id) + " h=" + b.height() + " cls=" + e.getClassName()
+                + " big=" + big + " horiz=" + horizontal + " grace=" + !afterGrace;
+        if (big && !horizontal && afterGrace) swipedInViewer = true;
+    }
+
+    // ---------------------------------------------------------------- analysis
+
+    private long lastAnalyzeCost;
+
+    private void analyzeNow() {
+        long t0 = SystemClock.elapsedRealtime();
+        lastAnalyzeAt = t0;
+        handler.removeCallbacks(analyzeRunnable);
+        analyzePending = false;
+        analyzeInner();
+        lastAnalyzeCost = SystemClock.elapsedRealtime() - t0;
+    }
+
+    private void analyzeInner() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        if (root == null || root.getPackageName() == null) return;
+        String pkg = root.getPackageName().toString();
+        if (pkg.equals(getPackageName())) return;
+        if (!IG.equals(pkg)) {
+            leaveInstagram();
+            return;
+        }
+        igForeground = true;
+        startTicking();
+
+        Snap s = snapshot(root);
+        lastSnap = s;
+        long now = SystemClock.elapsedRealtime();
+        if (s.clips && !inClipsViewer) {
+            inClipsViewer = true;
+            clipsEnteredAt = now;
+            swipedInViewer = false;
+        } else if (!s.clips && inClipsViewer) {
+            inClipsViewer = false;
+            swipedInViewer = false;
+        }
+
+        screen = classify(s);
+        if (screen != Screen.HOME_FEED) scrolledToTopThisVisit = false;
+        enforce(s, now);
+        updateIndicators();
+
+        if (store.debug() && now - lastDumpAt > 1500) {
+            lastDumpAt = now;
+            store.setLastDump(dump(s));
+        }
+    }
+
+    private Snap snapshot(AccessibilityNodeInfo root) {
+        Snap s = new Snap();
+        root.getBoundsInScreen(s.root);
+        int h = Math.max(1, s.root.height());
+        ArrayDeque<AccessibilityNodeInfo> stack = new ArrayDeque<>();
+        stack.push(root);
+        while (!stack.isEmpty() && s.nodes < 5000) {
+            AccessibilityNodeInfo n = stack.pop();
+            s.nodes++;
+            if (!n.isVisibleToUser()) continue;
+            Rect b = new Rect();
+            n.getBoundsInScreen(b);
+            String id = shortId(n.getViewIdResourceName());
+            CharSequence dcs = n.getContentDescription();
+            String desc = dcs == null ? null : dcs.toString();
+
+            if (id != null) {
+                if (!s.ids.containsKey(id)) s.ids.put(id, b);
+                if (id.equals("tab_bar")) {
+                    s.tabBar = true;
+                    s.tabBarFromId = true;
+                    s.tabBarRect = new Rect(b);
+                }
+                String tab = TAB_IDS.get(id);
+                if (tab != null && b.top > s.root.top + h * 0.6f) { // bottom tabs only
+                    s.tabBar = true;
+                    s.pillRect = union(s.pillRect, b);
+                    if (!s.tabBarFromId) s.tabBarRect = union(s.tabBarRect, b);
+                    if (n.isSelected()) s.tab = tab;
+                    if ("home".equals(tab)) s.homeTab = n;
+                }
+                if (id.equals("action_bar_button_back")) s.back = true;
+                if (id.equals("reels_tray_container")) s.trayRect = b;
+                if (id.equals("action_bar_search_edit_text")) {
+                    s.searchRect = b;
+                    CharSequence t = n.getText();
+                    boolean hint = Build.VERSION.SDK_INT >= 26 && n.isShowingHintText();
+                    if (n.isFocused() || (t != null && t.length() > 0 && !hint)) s.searchActive = true;
+                }
+                if (id.contains("clips_viewer") && b.height() > h * 0.6f) s.clips = true;
+            }
+            if (desc != null) {
+                if (n.isSelected() && s.tab == null && b.top > s.root.top + h * 0.8f) {
+                    String tab = TAB_DESCS.get(desc);
+                    if (tab != null) s.tab = tab;
+                }
+                if (desc.equals("Back") && b.top < s.root.top + h * 0.2f) s.back = true;
+            }
+            if (n.isSelected() && s.selected.size() < 12) {
+                s.selected.add((id != null ? id : "?") + (desc != null ? " \"" + desc + "\"" : ""));
+            }
+            for (int i = n.getChildCount() - 1; i >= 0; i--) {
+                AccessibilityNodeInfo c = n.getChild(i);
+                if (c != null) stack.push(c);
+            }
+        }
+        return s;
+    }
+
+    private Screen classify(Snap s) {
+        if (s.clips) {
+            if ("reels".equals(s.tab)) return Screen.REELS_TAB;
+            return swipedInViewer ? Screen.REEL_SWIPED : Screen.SINGLE_REEL;
+        }
+        if (s.tabBar && !s.back) {
+            if ("home".equals(s.tab)) return Screen.HOME_FEED;
+            if ("search".equals(s.tab) && !s.searchActive) return Screen.EXPLORE_GRID;
+        }
+        return Screen.OTHER;
+    }
+
+    private static boolean isScrollZone(Screen sc) {
+        return sc == Screen.HOME_FEED || sc == Screen.EXPLORE_GRID
+                || sc == Screen.REELS_TAB || sc == Screen.REEL_SWIPED;
+    }
+
+    // ---------------------------------------------------------------- blocking
+
+    private void enforce(Snap s, long now) {
+        boolean out = store.remainingMs() <= 0;
+        if (!out || !isScrollZone(screen)) {
+            hideBlock();
+            return;
+        }
+        switch (screen) {
+            case HOME_FEED: {
+                // Feed scrolled down, stories off screen: tap Home once so Instagram jumps to the top.
+                if (s.trayRect == null && s.homeTab != null && !scrolledToTopThisVisit) {
+                    scrolledToTopThisVisit = true;
+                    s.homeTab.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                }
+                int top = s.trayRect != null ? s.trayRect.bottom : s.root.top;
+                showBlock(s, top, "Home feed is closed for today.\n\n"
+                        + "Stories, DMs, profiles and search still work.");
+                break;
+            }
+            case EXPLORE_GRID: {
+                int top = s.searchRect != null ? s.searchRect.bottom + dp(12) : s.root.top + dp(120);
+                showBlock(s, top, "Explore is closed for today.\n\nTap the search bar to find someone.");
+                break;
+            }
+            case REELS_TAB:
+                hideBlock();
+                if (now - lastActionAt > 1500) {
+                    lastActionAt = now;
+                    Toast.makeText(this, "Reels time is over for today", Toast.LENGTH_SHORT).show();
+                    openDmInbox();
+                }
+                break;
+            case REEL_SWIPED:
+                hideBlock();
+                if (now - lastActionAt > 1200) {
+                    lastActionAt = now;
+                    Toast.makeText(this, "Scroll time is over. Only the reel you were sent.", Toast.LENGTH_SHORT).show();
+                    performGlobalAction(GLOBAL_ACTION_BACK);
+                }
+                break;
+            default:
+                hideBlock();
+        }
+    }
+
+    private void openDmInbox() {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("instagram://direct-inbox"));
+            i.setPackage(IG);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception ex) {
+            performGlobalAction(GLOBAL_ACTION_BACK);
+        }
+    }
+
+    private void leaveInstagram() {
+        igForeground = false;
+        screen = Screen.NOT_INSTAGRAM;
+        inClipsViewer = false;
+        swipedInViewer = false;
+        hideBlock();
+        hideChip();
+        hideDebug();
+    }
+
+    private void startTicking() {
+        if (ticking) return;
+        ticking = true;
+        lastTickAt = SystemClock.elapsedRealtime();
+        handler.postDelayed(tickRunnable, 1000);
+    }
+
+    // ---------------------------------------------------------------- overlays
+
+    private WindowManager.LayoutParams overlayParams(int w, int h, boolean touchable) {
+        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+        if (!touchable) flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(w, h,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, flags, PixelFormat.TRANSLUCENT);
+        if (Build.VERSION.SDK_INT >= 28) {
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        }
+        return lp;
+    }
+
+    static final int BLOCK_COLOR = Color.rgb(18, 18, 18);
+
+    /** One overlay window at a fixed screen rectangle. */
+    private final class Win {
+        final View view;
+        final boolean touchable;
+        Rect rect;
+
+        Win(View view, boolean touchable) {
+            this.view = view;
+            this.touchable = touchable;
+        }
+
+        void show(Rect r) {
+            if (r.width() <= 0 || r.height() <= 0) {
+                hide();
+                return;
+            }
+            if (r.equals(rect)) return;
+            WindowManager.LayoutParams lp = overlayParams(r.width(), r.height(), touchable);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = r.left;
+            lp.y = r.top;
+            try {
+                if (rect == null) wm.addView(view, lp);
+                else wm.updateViewLayout(view, lp);
+                rect = new Rect(r);
+            } catch (Exception ex) {
+                rect = null;
+            }
+        }
+
+        void hide() {
+            if (rect == null) return;
+            try {
+                wm.removeView(view);
+            } catch (Exception ignored) {
+            }
+            rect = null;
+        }
+    }
+
+    /** Fills its window with the block colour, except for a capsule-shaped hole (the nav pill). */
+    private static final class HoleView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF hole = new RectF();
+        private final Path path = new Path();
+
+        HoleView(Context c) {
+            super(c);
+            paint.setColor(BLOCK_COLOR);
+        }
+
+        void setHole(Rect r) {
+            if (hole.left == r.left && hole.top == r.top && hole.right == r.right && hole.bottom == r.bottom) return;
+            hole.set(r);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            path.reset();
+            path.setFillType(Path.FillType.EVEN_ODD);
+            path.addRect(0, 0, getWidth(), getHeight(), Path.Direction.CW);
+            float rad = hole.height() / 2f;
+            path.addRoundRect(hole, rad, rad, Path.Direction.CW);
+            c.drawPath(path, paint);
+        }
+    }
+
+    private TextView blockText;
+    private HoleView holeView;
+    private Win mainWin, frameWin, leftWin, rightWin, belowWin;
+
+    private void ensureBlockWindows() {
+        if (mainWin != null) return;
+        blockText = new TextView(this);
+        blockText.setBackgroundColor(BLOCK_COLOR);
+        blockText.setTextColor(Color.WHITE);
+        blockText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        blockText.setGravity(Gravity.CENTER);
+        blockText.setPadding(dp(32), dp(32), dp(32), dp(32));
+        blockText.setClickable(true); // eat touches so the feed can't scroll underneath
+        mainWin = new Win(blockText, true);
+        holeView = new HoleView(this);
+        frameWin = new Win(holeView, false);   // draws around the pill, lets touches through
+        leftWin = new Win(touchEater(), true);  // invisible strips that stop touches beside
+        rightWin = new Win(touchEater(), true); // and below the pill from reaching the feed
+        belowWin = new Win(touchEater(), true);
+    }
+
+    private View touchEater() {
+        View v = new View(this);
+        v.setClickable(true);
+        return v;
+    }
+
+    /** The nav pill on screen: the bottom tab buttons plus the pill's own padding. */
+    private Rect pillRect(Snap s) {
+        if (s.pillRect == null) return null;
+        Rect p = new Rect(s.pillRect);
+        p.inset(-dp(7), -dp(3)); // a hair inside the pill's real edge, so no feed peeks out
+        return p;
+    }
+
+    /** Covers everything from {@code top} to the bottom of the screen except the nav pill. */
+    private void showBlock(Snap s, int top, String msg) {
+        ensureBlockWindows();
+        Rect pill = pillRect(s);
+        int w = s.root.width();
+        int bottom = s.root.bottom;
+        int mainBottom = pill != null ? pill.top : bottom;
+        if (mainBottom - top < dp(80)) {
+            hideBlock();
+            return;
+        }
+        blockText.setText(msg);
+        mainWin.show(new Rect(0, top, w, mainBottom));
+        if (pill != null) {
+            Rect frame = new Rect(0, pill.top, w, bottom);
+            Rect hole = new Rect(pill);
+            hole.offset(-frame.left, -frame.top);
+            holeView.setHole(hole);
+            frameWin.show(frame);
+            leftWin.show(new Rect(0, pill.top, pill.left, bottom));
+            rightWin.show(new Rect(pill.right, pill.top, w, bottom));
+            belowWin.show(new Rect(pill.left, pill.bottom, pill.right, bottom));
+        } else {
+            frameWin.hide();
+            leftWin.hide();
+            rightWin.hide();
+            belowWin.hide();
+        }
+        mute();
+    }
+
+    private void hideBlock() {
+        if (mainWin != null) {
+            mainWin.hide();
+            frameWin.hide();
+            leftWin.hide();
+            rightWin.hide();
+            belowWin.hide();
+        }
+        unmute();
+    }
+
+    private void updateIndicators() {
+        long rem = store.remainingMs();
+        String chip = null;
+        if (igForeground && isScrollZone(screen) && rem > 0) {
+            chip = "⏳ " + fmt(rem) + " scroll time left";
+        } else if (igForeground && screen == Screen.SINGLE_REEL) {
+            chip = rem > 0 ? "Swiping to more reels uses scroll time (" + fmt(rem) + " left)"
+                    : "Just this reel. Swiping is off for today.";
+        }
+        if (chip != null) showChip(chip);
+        else hideChip();
+
+        if (igForeground && store.debug()) showDebug(debugText());
+        else hideDebug();
+    }
+
+    private void showChip(String text) {
+        if (chipView == null) {
+            chipView = new TextView(this);
+            chipView.setTextColor(Color.WHITE);
+            chipView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            chipView.setPadding(dp(12), dp(5), dp(12), dp(5));
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(Color.argb(200, 0, 0, 0));
+            bg.setCornerRadius(dp(20));
+            chipView.setBackground(bg);
+        }
+        chipView.setText(text);
+        if (chipShown) return;
+        WindowManager.LayoutParams lp = overlayParams(WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT, false);
+        lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        lp.y = dp(44);
+        try {
+            wm.addView(chipView, lp);
+            chipShown = true;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void hideChip() {
+        if (!chipShown) return;
+        try {
+            wm.removeView(chipView);
+        } catch (Exception ignored) {
+        }
+        chipShown = false;
+    }
+
+    private void showDebug(String text) {
+        if (debugView == null) {
+            debugView = new TextView(this);
+            debugView.setTextColor(Color.GREEN);
+            debugView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            debugView.setBackgroundColor(Color.argb(170, 0, 0, 0));
+            debugView.setPadding(dp(6), dp(4), dp(6), dp(4));
+        }
+        debugView.setText(text);
+        if (debugShown) return;
+        WindowManager.LayoutParams lp = overlayParams(WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT, false);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        lp.y = dp(90);
+        try {
+            wm.addView(debugView, lp);
+            debugShown = true;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void hideDebug() {
+        if (!debugShown) return;
+        try {
+            wm.removeView(debugView);
+        } catch (Exception ignored) {
+        }
+        debugShown = false;
+    }
+
+    // ---------------------------------------------------------------- sound
+
+    private void mute() {
+        if (muted) return;
+        int v = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+        store.setSavedVolume(v);
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
+        muted = true;
+    }
+
+    private void unmute() {
+        if (!muted) return;
+        int v = store.savedVolume();
+        if (v > 0 && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0);
+        }
+        store.setSavedVolume(-1);
+        muted = false;
+    }
+
+    // ---------------------------------------------------------------- debug
+
+    private String debugText() {
+        Snap s = lastSnap;
+        if (s == null) return "ScrollGate: no data yet";
+        return "ScrollGate debug\n"
+                + "screen: " + screen + "\n"
+                + "tab: " + s.tab + "  tabBar: " + s.tabBar + "  back: " + s.back + "\n"
+                + "clips: " + s.clips + "  swiped: " + swipedInViewer + "\n"
+                + "search active: " + s.searchActive + "  tray: " + (s.trayRect != null) + "\n"
+                + "left today: " + fmt(store.remainingMs()) + "  nodes: " + s.nodes
+                + "  took: " + lastAnalyzeCost + "ms";
+    }
+
+    private String dump(Snap s) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("ScrollGate screen info\n");
+        sb.append("screen=").append(screen).append(" tab=").append(s.tab)
+                .append(" tabBar=").append(s.tabBar).append(" back=").append(s.back)
+                .append(" clips=").append(s.clips).append(" swiped=").append(swipedInViewer)
+                .append(" searchActive=").append(s.searchActive).append(" nodes=").append(s.nodes)
+                .append(" root=").append(s.root.toShortString()).append('\n');
+        sb.append("last scroll: ").append(lastScrollInfo).append('\n');
+        sb.append("selected: ").append(s.selected).append('\n');
+        sb.append("ids:\n");
+        List<String> keys = new ArrayList<>(s.ids.keySet());
+        Collections.sort(keys);
+        for (String k : keys) {
+            if (sb.length() > 7000) {
+                sb.append("...\n");
+                break;
+            }
+            sb.append(k).append(' ').append(s.ids.get(k).toShortString()).append('\n');
+        }
+        return sb.toString();
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private static String shortId(String full) {
+        if (full == null) return null;
+        int i = full.indexOf(":id/");
+        return i >= 0 ? full.substring(i + 4) : full;
+    }
+
+    private static Rect union(Rect a, Rect b) {
+        if (a == null) return new Rect(b);
+        a.union(b);
+        return a;
+    }
+
+    private static String fmt(long ms) {
+        long sec = ms / 1000;
+        return (sec / 60) + ":" + String.format("%02d", sec % 60);
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+}

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ScrollGate</string>
+    <string name="service_desc">ScrollGate reads which Instagram screen is open (Home feed, Reels tab, Explore, a reel someone sent you) so it can limit endless scrolling. It works only on Instagram, has no internet access and stores nothing except your daily scroll time.</string>
+</resources>
