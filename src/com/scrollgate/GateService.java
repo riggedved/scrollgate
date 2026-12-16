@@ -2,7 +2,6 @@ package com.scrollgate;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
-import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -12,7 +11,6 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioManager;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -45,7 +43,7 @@ import java.util.Map;
  *   REEL_SWIPED   a reel opened from somewhere else (a DM, a profile) after you swipe to the next one
  *
  * Time on those screens comes out of a daily budget. When it runs out, Home and Explore
- * get covered below the stories / search bar, the Reels tab jumps to your DMs, and
+ * get covered below the stories / search bar, the Reels tab is blacked out, and
  * swiping past a sent reel goes back.
  */
 public class GateService extends AccessibilityService {
@@ -208,12 +206,9 @@ public class GateService extends AccessibilityService {
         AccessibilityNodeInfo src = e.getSource();
         String tab = src == null ? null : TAB_IDS.get(shortId(src.getViewIdResourceName()));
         if (tab == null) return false;
-        if ("reels".equals(tab) && store.remainingMs() <= 0) {
-            long now = SystemClock.elapsedRealtime();
-            lastActionAt = now;
-            Toast.makeText(this, "Reels time is over for today", Toast.LENGTH_SHORT).show();
-            openDmInbox();
-            return true;
+        if ("reels".equals(tab) && store.remainingMs() <= 0 && lastSnap != null) {
+            // Black out at the tap itself, before the first reel can show or play.
+            showBlock(lastSnap, lastSnap.root.top, REELS_MSG);
         }
         analyzeNow();
         return true;
@@ -388,12 +383,7 @@ public class GateService extends AccessibilityService {
                 break;
             }
             case REELS_TAB:
-                hideBlock();
-                if (now - lastActionAt > 1500) {
-                    lastActionAt = now;
-                    Toast.makeText(this, "Reels time is over for today", Toast.LENGTH_SHORT).show();
-                    openDmInbox();
-                }
+                showBlock(s, s.root.top, REELS_MSG);
                 break;
             case REEL_SWIPED:
                 hideBlock();
@@ -408,16 +398,8 @@ public class GateService extends AccessibilityService {
         }
     }
 
-    private void openDmInbox() {
-        try {
-            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("instagram://direct-inbox"));
-            i.setPackage(IG);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-        } catch (Exception ex) {
-            performGlobalAction(GLOBAL_ACTION_BACK);
-        }
-    }
+    private static final String REELS_MSG = "Reels are closed for today.\n\n"
+            + "Reels sent to you in DMs still play.";
 
     private void leaveInstagram() {
         igForeground = false;

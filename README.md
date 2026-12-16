@@ -7,7 +7,7 @@ ScrollGate is a small accessibility-service app that watches which Instagram scr
 | Always allowed | Uses scroll time, then blocked |
 |---|---|
 | DMs and Instants | Home feed (covered below the stories row) |
-| Reels sent to you in DMs | Reels tab (jumps to your DMs) |
+| Reels sent to you in DMs | Reels tab (blacked out, sound muted) |
 | Stories | Explore grid (covered below the search bar) |
 | Profiles, search, posting | Swiping to more reels after one you were sent (goes back to the chat) |
 
