@@ -31,7 +31,6 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -598,7 +597,7 @@ public class GateService extends AccessibilityService {
                 hideBlock();
                 if (now - lastActionAt > 1200) {
                     lastActionAt = now;
-                    Toast.makeText(this, "That's all for today 👋  Back to your chat", Toast.LENGTH_SHORT).show();
+                    flashChip(chipText("🚫  Can't watch more reels", " today"), 2500);
                     performGlobalAction(GLOBAL_ACTION_BACK);
                 }
                 break;
@@ -802,13 +801,13 @@ public class GateService extends AccessibilityService {
     private void updateIndicators() {
         long rem = store.remainingMs();
         CharSequence chip = null;
-        if (igForeground && isScrollZone(screen) && rem > 0) {
+        if (igForeground && SystemClock.elapsedRealtime() < flashUntil) {
+            chip = flashText;
+        } else if (igForeground && isScrollZone(screen) && rem > 0) {
             chip = chipText("⏳  " + fmt(rem) + " left", "  today");
-        } else if (igForeground && screen == Screen.SINGLE_REEL) {
-            chip = rem > 0
-                    ? chipText("📨  Sent to you", "  ·  swiping on uses scroll time")
-                    : chipText("📨  Enjoy this one", "  ·  more reels are paused today");
         }
+        // A reel someone sent you plays with nothing on top; a message shows only if you
+        // try to swipe on to more reels (see enforce, REEL_SWIPED).
         if (chip != null) showChip(chip);
         else hideChip();
 
@@ -816,7 +815,18 @@ public class GateService extends AccessibilityService {
         else hideDebug();
     }
 
-    /** A bold lead ("📨  Sent to you") followed by softer detail text. */
+    private CharSequence flashText;
+    private long flashUntil;
+
+    /** Shows a chip message for a few seconds, over whatever screen comes next. */
+    private void flashChip(CharSequence text, long ms) {
+        flashText = text;
+        flashUntil = SystemClock.elapsedRealtime() + ms;
+        updateIndicators();
+        handler.postDelayed(this::updateIndicators, ms + 50);
+    }
+
+    /** A bold lead followed by softer detail text. */
     private static CharSequence chipText(String lead, String detail) {
         SpannableStringBuilder sb = new SpannableStringBuilder(lead);
         sb.setSpan(new StyleSpan(Typeface.BOLD), 0, lead.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
@@ -834,7 +844,9 @@ public class GateService extends AccessibilityService {
             chipView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
             chipView.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
             chipView.setPadding(dp(14), dp(7), dp(14), dp(7));
-            chipView.setSingleLine(true);
+            // Never wider than the screen; a long message wraps instead of being cut off.
+            chipView.setMaxWidth(getResources().getDisplayMetrics().widthPixels - dp(40));
+            chipView.setGravity(Gravity.CENTER);
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(Color.argb(225, 25, 25, 25));
             bg.setStroke(dp(1), Color.argb(45, 255, 255, 255));
