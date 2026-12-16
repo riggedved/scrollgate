@@ -21,7 +21,7 @@ Write-Host '2/6 Linking resources and manifest'
 Run "$bt\aapt2.exe" @('link', '-o', "$build\unsigned.apk", '-I', $androidJar,
     '--manifest', "$root\AndroidManifest.xml", '--java', "$build\gen",
     '--min-sdk-version', '26', '--target-sdk-version', '34',
-    '--version-code', '1', '--version-name', '1.0', "$build\res.zip")
+    '--version-code', '2', '--version-name', '1.1', "$build\res.zip")
 
 Write-Host '3/6 Compiling Java'
 $sources = @(Get-ChildItem -Recurse "$root\src", "$build\gen" -Filter *.java | ForEach-Object FullName)
