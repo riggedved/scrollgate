@@ -24,6 +24,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -109,6 +110,7 @@ public class GateService extends AccessibilityService {
     private boolean inClipsViewer;
     private long clipsEnteredAt;
     private boolean swipedInViewer;
+    private boolean viewerIsReelsTab;
 
     private long lastActionAt;
     private long lastDumpAt;
@@ -189,13 +191,72 @@ public class GateService extends AccessibilityService {
         String pkg = e.getPackageName() == null ? "" : e.getPackageName().toString();
         if (pkg.equals(getPackageName())) return;
         int type = e.getEventType();
-        if (IG.equals(pkg)) {
-            lastEventTime = e.getEventTime();
-            if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) onScroll(e);
-            if (type == AccessibilityEvent.TYPE_VIEW_CLICKED && onTabClicked(e)) return;
-            requestAnalyze();
-        } else if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && igForeground) {
-            requestAnalyze(); // maybe we left Instagram
+        // The service config limits events to Instagram (android:packageNames), so other
+        // apps' events never reach us. This check is just a safety net.
+        if (!IG.equals(pkg)) return;
+        lastEventTime = e.getEventTime();
+        if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED) onScroll(e);
+        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED && onTabClicked(e)) return;
+        requestAnalyze();
+    }
+
+    // ---------------------------------------------------------------- leaving Instagram
+
+    // Instagram sends no event when you leave it, and we get no other app's events. So while
+    // Instagram is open we check, every LEAVE_CHECK_MS, only WHICH app is in front: its package
+    // name, without reading any of that app's screen. Once it isn't Instagram we stop checking.
+    private static final long LEAVE_CHECK_MS = 250;
+    private boolean leaveChecking;
+
+    private final Runnable leaveCheck = new Runnable() {
+        @Override
+        public void run() {
+            if (!igForeground) {
+                leaveChecking = false;
+                return;
+            }
+            workerHandler.post(() -> {
+                String pkg = activePackage();
+                handler.post(() -> {
+                    if (pkg != null && !IG.equals(pkg)) {
+                        leaveInstagram();
+                    }
+                    if (igForeground) handler.postDelayed(leaveCheck, LEAVE_CHECK_MS);
+                    else leaveChecking = false;
+                });
+            });
+        }
+    };
+
+    private void startLeaveCheck() {
+        if (leaveChecking) return;
+        leaveChecking = true;
+        handler.postDelayed(leaveCheck, LEAVE_CHECK_MS);
+    }
+
+    static final String OTHER_APP = "(other app)";
+
+    /**
+     * Which app is in front: IG, OTHER_APP, or null if unknown. Runs on the worker thread.
+     *
+     * Because the service is limited to Instagram, Android gives us no content (not even a
+     * package name) for other apps' windows. So we look at the window list: if the active
+     * window is Instagram's we can read its top element; if it's a window we can't read, or
+     * no Instagram window is active, another app is in front.
+     */
+    private String activePackage() {
+        try {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows == null || windows.isEmpty()) return OTHER_APP;
+            for (AccessibilityWindowInfo w : windows) {
+                if (!w.isActive()) continue;
+                AccessibilityNodeInfo root = Build.VERSION.SDK_INT >= 33 ? w.getRoot(0) : w.getRoot();
+                if (root == null || root.getPackageName() == null) return OTHER_APP;
+                return root.getPackageName().toString();
+            }
+            return OTHER_APP; // no active window we're allowed to see
+        } catch (RuntimeException ex) {
+            return null;
         }
     }
 
@@ -249,10 +310,16 @@ public class GateService extends AccessibilityService {
     private Read readScreen() {
         Read r = new Read();
         try {
+            // First only ask which app is in front; read the screen only if it's Instagram.
+            r.pkg = activePackage();
+            if (!IG.equals(r.pkg)) return r;
             AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root == null || root.getPackageName() == null) return r;
-            r.pkg = root.getPackageName().toString();
-            if (IG.equals(r.pkg)) r.snap = snapshot(root);
+            if (root == null || root.getPackageName() == null
+                    || !IG.equals(root.getPackageName().toString())) {
+                r.pkg = null;
+                return r;
+            }
+            r.snap = snapshot(root);
         } catch (RuntimeException ex) {
             Log.w(TAG, "read failed: " + ex);
             r.pkg = null;
@@ -343,13 +410,14 @@ public class GateService extends AccessibilityService {
     private volatile long lastEventTime; // uptimeMillis of the latest Instagram event
 
     private void apply(Read r) {
-        if (r.pkg == null || r.pkg.equals(getPackageName())) return;
+        if (r.pkg == null) return;
         if (!IG.equals(r.pkg)) {
             leaveInstagram();
             return;
         }
         igForeground = true;
         startTicking();
+        startLeaveCheck();
 
         Snap s = r.snap;
         lastSnap = s;
@@ -363,6 +431,7 @@ public class GateService extends AccessibilityService {
         } else if (!s.clips && inClipsViewer) {
             inClipsViewer = false;
             swipedInViewer = false;
+            viewerIsReelsTab = false;
         }
 
         screen = classify(s);
@@ -441,7 +510,10 @@ public class GateService extends AccessibilityService {
 
     private Screen classify(Snap s) {
         if (s.clips) {
-            if ("reels".equals(s.tab)) return Screen.REELS_TAB;
+            // Instagram sometimes drops the tab selection for a moment; once this viewer was
+            // seen as the Reels tab, it stays the Reels tab until the viewer closes.
+            if ("reels".equals(s.tab)) viewerIsReelsTab = true;
+            if (viewerIsReelsTab && (s.tab == null || "reels".equals(s.tab))) return Screen.REELS_TAB;
             return swipedInViewer ? Screen.REEL_SWIPED : Screen.SINGLE_REEL;
         }
         if (s.tabBar && !s.back) {
@@ -510,6 +582,7 @@ public class GateService extends AccessibilityService {
         screen = Screen.NOT_INSTAGRAM;
         inClipsViewer = false;
         swipedInViewer = false;
+        viewerIsReelsTab = false;
         hideBlock();
         hideChip();
         hideDebug();

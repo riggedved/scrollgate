@@ -13,7 +13,7 @@ ScrollGate is a small accessibility-service app that watches which Instagram scr
 
 - **Daily budget:** 10 minutes by default; resets at midnight. A small chip shows the time left while you scroll.
 - **No cheating in the moment:** lowering the limit applies right away; raising it starts tomorrow.
-- **Private:** no internet permission. It stores only your daily scroll time on the phone.
+- **Private:** no internet permission. It stores only your daily scroll time on the phone. Android sends it events from Instagram only, and it reads only Instagram's screen; for other apps it sees nothing but the fact that a non-Instagram window is in front.
 - **Language independent:** screens are detected by Instagram's internal view IDs, not by on-screen text.
 
 ## Install
